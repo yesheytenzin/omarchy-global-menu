@@ -1,0 +1,8 @@
+enabled = true
+height = 28
+show_app_name = true
+menu_spacing = 12
+theme = "auto"
+transparency = false
+fallback = "minimal"
+exclusions = []
