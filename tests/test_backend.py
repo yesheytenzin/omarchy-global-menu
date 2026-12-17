@@ -2,6 +2,8 @@ import importlib.util
 import json
 import os
 import pathlib
+import socket
+import subprocess
 import tempfile
 import time
 import unittest
@@ -481,6 +483,301 @@ class BackendTests(unittest.TestCase):
                 gtk_ini = pathlib.Path(tmp) / ".config" / "gtk-3.0" / "settings.ini"
                 self.assertIn("gtk-shell-shows-menubar=1", gtk_ini.read_text(encoding="utf-8"))
 
+
+    def test_plugin_settings_opt_out_disables_automatic_writes_and_keyboard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shell_config = pathlib.Path(tmp) / "omarchy" / "shell.json"
+            shell_config.parent.mkdir(parents=True)
+            shell_config.write_text(json.dumps({
+                "bar": {"layout": {"left": [{
+                    "id": BACKEND.PLUGIN_ID,
+                    "manageNativeMenuBars": False,
+                    "allowKeyboardFallback": False,
+                }]}}
+            }))
+            settings = pathlib.Path(tmp) / "VSCodium" / "User" / "settings.json"
+            settings.parent.mkdir(parents=True)
+            settings.write_text("{}\n", encoding="utf-8")
+            argv = pathlib.Path(tmp) / ".vscode-oss" / "argv.json"
+            argv.parent.mkdir()
+            argv.write_text("{}\n", encoding="utf-8")
+            window = {
+                "class": "codium",
+                "initialClass": "codium",
+                "pid": 1,
+                "address": "0x1",
+            }
+            with mock.patch.dict(os.environ, {
+                "XDG_CONFIG_HOME": tmp,
+                "HOME": tmp,
+            }), mock.patch.object(
+                BACKEND,
+                "desktop_entry_for",
+                return_value={"stem": "codium", "wm_class": ""},
+            ):
+                self.assertFalse(BACKEND.manage_native_menu_bars_enabled())
+                self.assertFalse(BACKEND.allow_keyboard_fallback_enabled())
+                BACKEND.apply_native_menubar_hide(window, True)
+                BACKEND.apply_startup_integration()
+                self.assertEqual(settings.read_text(encoding="utf-8"), "{}\n")
+                self.assertEqual(argv.read_text(encoding="utf-8"), "{}\n")
+                with mock.patch.object(
+                    BACKEND, "window_is_focused_pid", return_value=True
+                ), mock.patch.object(BACKEND.subprocess, "run") as run:
+                    self.assertFalse(
+                        BACKEND.run_wtype(["-k", "Escape"], expected_pid=123)
+                    )
+                    run.assert_not_called()
+
+                shell_config.write_text(json.dumps({
+                    "bar": {"layout": {"left": [{
+                        "id": BACKEND.PLUGIN_ID,
+                        "manageNativeMenuBars": True,
+                        "allowKeyboardFallback": True,
+                    }]}}
+                }))
+                with mock.patch.object(
+                    BACKEND, "window_is_focused_pid", return_value=False
+                ), mock.patch.object(BACKEND.subprocess, "run") as run:
+                    self.assertFalse(
+                        BACKEND.run_wtype(["-k", "Escape"], expected_pid=123)
+                    )
+                    run.assert_not_called()
+                with mock.patch.object(
+                    BACKEND, "window_is_focused_pid", return_value=True
+                ), mock.patch.object(BACKEND.subprocess, "run") as run:
+                    self.assertTrue(
+                        BACKEND.run_wtype(["-k", "Escape"], expected_pid=123)
+                    )
+                    run.assert_called_once()
+                    self.assertEqual(
+                        run.call_args[0][0], ["wtype", "-k", "Escape"]
+                    )
+
+    def test_config_writes_preserve_symlinks_and_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            dotfiles = root / "dotfiles"
+            dotfiles.mkdir()
+            settings_target = dotfiles / "settings.json"
+            settings_target.write_text('{\n  "theme": "Omarchy"\n}\n', encoding="utf-8")
+            os.chmod(settings_target, 0o640)
+            settings_link = root / "settings.json"
+            settings_link.symlink_to(settings_target)
+            self.assertTrue(
+                BACKEND.jsonc_update_file(str(settings_link), "a", 1)
+            )
+            self.assertTrue(settings_link.is_symlink())
+            self.assertEqual(
+                json.loads(settings_target.read_text(encoding="utf-8"))["a"], 1
+            )
+            self.assertEqual(os.stat(settings_target).st_mode & 0o777, 0o640)
+
+            ini_target = dotfiles / "settings.ini"
+            ini_target.write_text("[Settings]\nfoo=bar\n", encoding="utf-8")
+            ini_link = root / "settings.ini"
+            ini_link.symlink_to(ini_target)
+            self.assertTrue(
+                BACKEND.ini_set_setting(
+                    str(ini_link), "Settings", "baz", "qux"
+                )
+            )
+            self.assertTrue(ini_link.is_symlink())
+            self.assertIn(
+                "baz=qux", ini_target.read_text(encoding="utf-8")
+            )
+
+            css_dir = root / "config" / "gtk-3.0"
+            css_dir.mkdir(parents=True)
+            css_target = dotfiles / "gtk.css"
+            css_target.write_text("window { color: red; }\n", encoding="utf-8")
+            css_link = css_dir / "gtk.css"
+            css_link.symlink_to(css_target)
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root / "config")}):
+                self.assertTrue(BACKEND.ensure_gtk3_menubar_css())
+            self.assertTrue(css_link.is_symlink())
+            content = css_target.read_text(encoding="utf-8")
+            self.assertIn("window { color: red; }", content)
+            self.assertIn(BACKEND.GTK3_MENUBAR_CSS_MARKER, content)
+
+            outside = root / "other-user.json"
+            outside.write_text("{}\n", encoding="utf-8")
+            with mock.patch.object(BACKEND.os, "getuid", return_value=os.getuid() + 1):
+                self.assertFalse(
+                    BACKEND.jsonc_update_file(str(outside), "a", 1)
+                )
+            self.assertEqual(outside.read_text(encoding="utf-8"), "{}\n")
+
+    def test_runtime_socket_hardening_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            socket_path = root / "test.sock"
+            socket_path.write_text("regular file", encoding="utf-8")
+            self.assertFalse(BACKEND.remove_stale_socket(str(socket_path)))
+            self.assertTrue(socket_path.exists())
+            socket_path.unlink()
+            socket_path.symlink_to(root / "missing-target")
+            self.assertFalse(BACKEND.remove_stale_socket(str(socket_path)))
+            self.assertTrue(socket_path.is_symlink())
+            socket_path.unlink()
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                server.bind(str(socket_path))
+                self.assertTrue(BACKEND.remove_stale_socket(str(socket_path)))
+                self.assertFalse(socket_path.exists())
+            finally:
+                server.close()
+
+            private_dir = root / "private"
+            private_dir.mkdir(mode=0o700)
+            os.chmod(private_dir, 0o700)
+            self.assertTrue(BACKEND.is_owner_only_directory(str(private_dir)))
+            os.chmod(private_dir, 0o755)
+            self.assertFalse(BACKEND.is_owner_only_directory(str(private_dir)))
+
+            first, second = socket.socketpair()
+            try:
+                uid = BACKEND.peer_uid(first)
+                self.assertIn(uid, (None, os.getuid()))
+            finally:
+                first.close()
+                second.close()
+
+            closed = []
+
+            class FakeConnection:
+                def recv(self, _size):
+                    return b"x" * (BACKEND.MAX_CLIENT_BUFFER + 16)
+
+                def close(self):
+                    closed.append(True)
+
+            with mock.patch.object(BACKEND, "MAX_CLIENT_BUFFER", 32):
+                BACKEND.handle_client(FakeConnection())
+            self.assertEqual(closed, [True])
+
+    def test_setup_preserves_restores_qt_env_and_cleans_without_jq(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            state_home = root / "state"
+            state_home.mkdir()
+            runtime = root / "run"
+            runtime.mkdir(mode=0o700)
+            os.chmod(runtime, 0o700)
+            plugin_dir = (
+                home / ".config" / "omarchy" / "plugins" / BACKEND.PLUGIN_ID
+            )
+            (plugin_dir / "qtstyle").mkdir(parents=True)
+            (plugin_dir / "global-menu-setup.sh").write_bytes(
+                (ROOT / "global-menu-setup.sh").read_bytes()
+            )
+            os.chmod(plugin_dir / "global-menu-setup.sh", 0o755)
+            (plugin_dir / "qtstyle" / "main.cpp").write_bytes(
+                (ROOT / "qtstyle" / "main.cpp").read_bytes()
+            )
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            hypr_log = root / "hypr.log"
+            system_log = root / "system.log"
+            scripts = {
+                "hyprctl": '#!/bin/bash\nprintf "%s\\n" "$*" >> "$FAKE_HYPR_LOG"\n',
+                "systemctl": (
+                    '#!/bin/bash\nprintf "%s\\n" "$*" >> "$FAKE_SYSTEM_LOG"\n'
+                    'if [[ "$*" == *"show-environment"* ]]; then\n'
+                    "  printf 'QT_PLUGIN_PATH=/opt/user/qt/lib\\n"
+                    "QT_STYLE_OVERRIDE=user-style\\n'\n"
+                    "fi\nexit 0\n"
+                ),
+                "pkg-config": "#!/bin/bash\nexit 0\n",
+                "moc": (
+                    '#!/bin/bash\nout=""\nwhile (($#)); do\n'
+                    '  if [[ $1 == -o ]]; then out=$2; shift 2; else shift; fi\n'
+                    'done\n[[ -n $out ]] && mkdir -p "$(dirname "$out")" && : > "$out"\nexit 0\n'
+                ),
+                "g++": (
+                    '#!/bin/bash\nout=""\nwhile (($#)); do\n'
+                    '  if [[ $1 == -o ]]; then out=$2; shift 2; else shift; fi\n'
+                    'done\n[[ -n $out ]] && mkdir -p "$(dirname "$out")" && : > "$out"\nexit 0\n'
+                ),
+                "omarchy": (
+                    '#!/bin/bash\nif [[ "$1 $2" == "plugin list" ]]; then\n'
+                    "  printf '[{\"id\":\"tenzin.omarchy-global-menu\",\"enabled\":false}]\\n'\n"
+                    "fi\nexit 0\n"
+                ),
+                "jq": "#!/bin/bash\nexit 1\n",
+                "sleep": "#!/bin/bash\nexit 0\n",
+            }
+            for name, content in scripts.items():
+                path = fake_bin / name
+                path.write_text(content, encoding="utf-8")
+                os.chmod(path, 0o755)
+            env = os.environ.copy()
+            env.update({
+                "HOME": str(home),
+                "XDG_STATE_HOME": str(state_home),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "XDG_RUNTIME_DIR": str(runtime),
+                "PATH": str(fake_bin) + ":" + env.get("PATH", "/usr/bin:/bin"),
+                "FAKE_HYPR_LOG": str(hypr_log),
+                "FAKE_SYSTEM_LOG": str(system_log),
+            })
+            script = str(plugin_dir / "global-menu-setup.sh")
+            subprocess.run(["bash", script, "--setup"], env=env, check=True)
+            log_lines = hypr_log.read_text(encoding="utf-8").splitlines()
+            plugin_qt = str(
+                state_home / "omarchy" / "global-menu" / "qtstyle"
+            )
+            self.assertIn(f"setenv QT_PLUGIN_PATH {plugin_qt}", log_lines)
+            self.assertIn("setenv QT_STYLE_OVERRIDE omarchyglobalmenu", log_lines)
+            orig = (
+                state_home / "omarchy" / "global-menu" / "qt-env-orig.json"
+            )
+            self.assertEqual(
+                json.loads(orig.read_text(encoding="utf-8")),
+                {
+                    "QT_PLUGIN_PATH": "/opt/user/qt/lib",
+                    "QT_STYLE_OVERRIDE": "user-style",
+                },
+            )
+            env_conf = (
+                home / ".config" / "environment.d" / "90-omarchy-global-menu.conf"
+            )
+            self.assertTrue(env_conf.exists())
+            self.assertIn(
+                "# >>> omarchy-global-menu >>>",
+                (home / ".bashrc").read_text(encoding="utf-8"),
+            )
+
+            # cleanup-after-unload parses plugin state with python3, not jq.
+            subprocess.run(
+                ["bash", script, "--cleanup-after-unload"],
+                env=env,
+                check=True,
+            )
+            self.assertIn(
+                "disable --now omarchy-global-menu.service",
+                system_log.read_text(encoding="utf-8"),
+            )
+            self.assertFalse(env_conf.exists())
+            self.assertNotIn(
+                "omarchy-global-menu",
+                (home / ".bashrc").read_text(encoding="utf-8"),
+            )
+            restored_lines = hypr_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn(
+                "setenv QT_PLUGIN_PATH /opt/user/qt/lib", restored_lines
+            )
+            self.assertIn(
+                "setenv QT_STYLE_OVERRIDE user-style", restored_lines
+            )
+
+            # Full cleanup removes saved environment originals and state.
+            subprocess.run(["bash", script, "--uninstall"], env=env, check=True)
+            self.assertFalse(
+                (state_home / "omarchy" / "global-menu").exists()
+            )
 
     def test_chromium_parse_menu_closes_opened_submenus_without_keyboard(self):
         class FakeNode:

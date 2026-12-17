@@ -6,6 +6,24 @@ automatically from the application itself; there are no per-app menu profiles.
 
 ![Omarchy Global Menu preview](preview.png)
 
+## Requirements
+
+- **Omarchy Quattro / Quickshell** with Hyprland and `hyprctl`
+- **Python 3** with **PyGObject / AT-SPI** (`python-gobject`, `at-spi2-core`) for
+  accessibility menu discovery
+- **`wtype`** for the optional synthetic keyboard fallback used to prime or
+  dismiss lazy Chromium/Electron menus (can be disabled with
+  `"allowKeyboardFallback": false`)
+- **systemd user session** for the backend service
+- **Optional:** Qt6 build tools (`moc`, `g++`, `pkg-config`) to build the
+  proxy-style plugin that hides native Qt Widgets menu bars. Without them the
+  plugin still runs, but Qt Widgets menu bars are not hidden.
+- **Optional integrations:** VS Code/VSCodium/Cursor/Windsurf accessibility
+  settings and GTK3/GTK4 settings/CSS hide native menu bars when those config
+  files exist.
+
+The plugin does not download or execute remote code, does not use `sudo` or
+`pkexec`, and does not require `jq`.
 
 ## Architecture
 
@@ -86,6 +104,44 @@ cp -a . ~/.config/omarchy/plugins/tenzin.omarchy-global-menu/
 omarchy-shell shell rescanPlugins
 omarchy plugin enable tenzin.omarchy-global-menu
 ```
+
+## What this plugin modifies / cleanup
+
+While enabled, the plugin manages the following user-level files and state.
+Existing content and comments are preserved where possible, and symlinked
+config files are updated through their target without replacing the symlink.
+
+- `~/.config/systemd/user/omarchy-global-menu.service` — backend unit created
+  and started by `global-menu-setup.sh --setup`
+- `~/.config/environment.d/90-omarchy-global-menu.conf` — sets
+  `QT_PLUGIN_PATH` and `QT_STYLE_OVERRIDE=omarchyglobalmenu`
+- `~/.bash_profile`, `~/.bashrc` — a marked `# >>> omarchy-global-menu >>>`
+  block exporting the Qt style environment
+- `~/.profile` — removed on cleanup if it contains the marker block
+- `hyprctl setenv QT_PLUGIN_PATH` / `QT_STYLE_OVERRIDE` — original values are
+  saved in `~/.local/state/omarchy/global-menu/qt-env-orig.json` before
+  overwriting and restored on disable/remove
+- `~/.config/VSCodium/User/settings.json`,
+  `~/.config/Code/User/settings.json` (and related VS Code-family paths) —
+  `window.menuBarVisibility`, `editor.accessibilitySupport`; also existing
+  `argv.json` files get `force-renderer-accessibility`
+- `~/.config/gtk-3.0/gtk.css`, `~/.config/gtk-3.0/settings.ini`,
+  `~/.config/gtk-4.0/settings.ini` — scoped GTK menu-bar hiding/accessibility
+  settings
+- `~/.local/state/omarchy/global-menu/` — built Qt style plugin, cleanup helper,
+  saved Qt environment originals
+- `~/.local/state/omarchy/global-menu-web-menus.json` and
+  `~/.local/state/omarchy/global-menu-dynamic-menus.json` — cached menu models
+  (mode `0600`)
+- `$XDG_RUNTIME_DIR/omarchy-global-menu-<user>.sock` — backend Unix socket
+  (owner-only runtime directory, mode `0600`)
+
+Disabling the plugin stops/removes the service, removes the Qt environment
+files/profile blocks, and restores `hyprctl` environment values while keeping
+menu caches for faster re-enable. Removing the plugin runs the full cleanup
+helper stored under `~/.local/state/omarchy/global-menu/cleanup`, deletes the
+caches/state directory, and unloads the plugin. Persistent VS Code and GTK app
+settings are left as documented below and can be reverted manually.
 
 ## Update
 
@@ -198,9 +254,20 @@ Per-widget settings live in the entry in `~/.config/omarchy/shell.json`:
   "id": "tenzin.omarchy-global-menu",
   "showAppName": true,
   "menuSpacing": 12,
-  "fontFamily": "Adwaita Sans"
+  "fontFamily": "Adwaita Sans",
+  "manageNativeMenuBars": true,
+  "allowKeyboardFallback": true
 }
 ```
+
+- `manageNativeMenuBars` (default `true`): when `false`, the backend will not
+  write VS Code/GTK settings or CSS and will not invoke the checked “Show
+  Menubar” accessibility action. The global menu still reads application menus,
+  but native menu bars are left untouched. Qt style environment setup performed
+  by `global-menu-setup.sh` is controlled separately by enable/disable.
+- `allowKeyboardFallback` (default `true`): when `false`, the backend never
+  invokes `wtype` for synthetic shortcuts (`Alt+F`, `Escape`, `Return`). Some
+  lazy Chromium/Electron menus may then stay unprimed or open longer.
 
 ## Compatibility and limitations
 
@@ -223,6 +290,13 @@ Per-widget settings live in the entry in `~/.config/omarchy/shell.json`:
   before installation need a restart to load the new style plugin. Apps that
   draw custom menus inside their own client area without a supported helper
   have no external toolkit menu bar to hide.
+- The backend reads `/proc/<pid>/exe`, `/proc/<pid>/cmdline`, and
+  `/proc/<pid>/task/*/children` for process identification and app cache
+  fingerprints. It only activates items in the currently focused application
+  and restricts its Unix socket to the current user.
+- The backend can use `wtype` to send `Alt+F`, `Escape`, or `Return` only while
+  the target window is focused. Set `"allowKeyboardFallback": false` in the
+  widget settings to disable synthetic keyboard input entirely.
 - Canonical `com.canonical.AppMenu.Registrar` is X11/XID-oriented and is not
   assumed to work on Wayland.
 

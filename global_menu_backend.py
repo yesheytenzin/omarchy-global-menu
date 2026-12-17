@@ -3,6 +3,9 @@ import copy
 import fcntl
 import json
 import os
+import stat
+import struct
+import tempfile
 import warnings
 import re
 import shlex
@@ -13,6 +16,8 @@ import time
 import configparser
 import xml.etree.ElementTree as ElementTree
 
+PLUGIN_ID = "tenzin.omarchy-global-menu"
+MAX_CLIENT_BUFFER = 64 * 1024
 LOCK_PATH = os.path.expanduser("~/.local/state/omarchy/global-menu.lock")
 WEB_MENU_CACHE_PATH = os.path.join(
     os.path.dirname(LOCK_PATH), "global-menu-web-menus.json"
@@ -21,8 +26,36 @@ DYNAMIC_MENU_CACHE_PATH = os.path.join(
     os.path.dirname(LOCK_PATH), "global-menu-dynamic-menus.json"
 )
 WEB_MENU_CACHE_LOCK = threading.Lock()
+
+
+def is_owner_only_directory(path):
+    try:
+        info = os.stat(path)
+    except Exception:
+        return False
+    return (
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.getuid()
+        and (stat.S_IMODE(info.st_mode) & 0o077) == 0
+    )
+
+
+def secure_runtime_dir():
+    """Return an owner-only runtime directory, never shared /tmp."""
+    candidates = []
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        candidates.append(runtime)
+    candidates.append(f"/run/user/{os.getuid()}")
+    for candidate in candidates:
+        if is_owner_only_directory(candidate):
+            return candidate
+    return os.path.join(os.path.dirname(LOCK_PATH), "runtime")
+
+
+RUNTIME_DIR = secure_runtime_dir()
 SOCKET_PATH = os.path.join(
-    os.environ.get("XDG_RUNTIME_DIR", "/tmp"),
+    RUNTIME_DIR,
     "omarchy-global-menu-" + os.environ.get("USER", str(os.getuid())) + ".sock",
 )
 
@@ -83,6 +116,66 @@ NATIVE_MENUBAR_HIDE_CLASSES = {
 def should_hide_native_menubar(window):
     """Return True when the global menu is enabled and native menus should be hidden."""
     return bool(global_menu_enabled and window)
+
+
+def shell_config_path():
+    config_root = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(config_root, "omarchy", "shell.json")
+
+
+def _coerce_bool(value, default):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def plugin_settings():
+    """Read per-widget opt-out settings from the shell.json layout entry."""
+    settings = {
+        "manageNativeMenuBars": True,
+        "allowKeyboardFallback": True,
+    }
+    try:
+        with open(shell_config_path(), "r", encoding="utf-8") as handle:
+            config = json.load(handle)
+    except Exception:
+        return settings
+    entry = None
+    layout = config.get("bar", {}).get("layout", {}) if isinstance(config, dict) else {}
+    if isinstance(layout, dict):
+        for section in layout.values():
+            if not isinstance(section, list):
+                continue
+            for item in section:
+                if isinstance(item, dict) and item.get("id") == PLUGIN_ID:
+                    entry = item
+                    break
+            if entry is not None:
+                break
+    if entry is None and isinstance(config, dict):
+        for item in config.get("plugins", []) or []:
+            if isinstance(item, dict) and item.get("id") == PLUGIN_ID:
+                entry = item
+                break
+    if isinstance(entry, dict):
+        for key in list(settings):
+            if key in entry:
+                settings[key] = _coerce_bool(entry[key], settings[key])
+    return settings
+
+
+def manage_native_menu_bars_enabled():
+    return bool(plugin_settings().get("manageNativeMenuBars", True))
+
+
+def allow_keyboard_fallback_enabled():
+    return bool(plugin_settings().get("allowKeyboardFallback", True))
 
 
 # ----------------------------------------------------------------------
@@ -235,12 +328,112 @@ def jsonc_set_top_level(text, key, value):
     return prefix + prop_text + suffix
 
 
-def jsonc_update_file(path, key, value):
+def safe_config_write_target(path):
+    """Resolve a config file's real target, preserving user symlinks.
+
+    Returns None for non-regular targets and files owned by another user.
+    """
+    if not isinstance(path, str) or not path:
+        return None
+    target = os.path.realpath(path) if os.path.islink(path) else path
     try:
+        info = os.stat(target)
+    except FileNotFoundError:
+        return target if os.path.isdir(os.path.dirname(target) or ".") else target
+    except Exception:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        return None
+    return target
+
+
+def atomic_config_write(target, text):
+    """Write a config file atomically with a unique temp file and safe mode."""
+    try:
+        parent = os.path.dirname(target) or "."
+        os.makedirs(parent, exist_ok=True)
+        mode = None
+        try:
+            info = os.stat(target)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                return False
+            mode = stat.S_IMODE(info.st_mode)
+        except FileNotFoundError:
+            mode = 0o600
+        fd, tmp = tempfile.mkstemp(prefix=".global-menu-", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = None
+                handle.write(text)
+            os.chmod(tmp, mode)
+            os.replace(tmp, target)
+            return True
+        except Exception:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+            return False
+    except Exception:
+        return False
+
+
+def read_private_json(path):
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return None
         with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except Exception:
+        return None
+
+
+def write_private_json(path, data):
+    try:
+        parent = os.path.dirname(path) or "."
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".global-menu-", dir=parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = None
+                json.dump(data, handle, ensure_ascii=True, separators=(",", ":"))
+            os.replace(tmp, path)
+            try:
+                os.chmod(path, 0o600)
+            except Exception:
+                pass
+            return True
+        except Exception:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+            return False
+    except Exception:
+        return False
+
+
+def jsonc_update_file(path, key, value):
+    target = safe_config_write_target(path)
+    if target is None:
+        return False
+    try:
+        with open(target, "r", encoding="utf-8") as handle:
             text = handle.read()
     except FileNotFoundError:
-        if not os.path.isdir(os.path.dirname(path)):
+        if not os.path.isdir(os.path.dirname(target) or "."):
             return False
         text = "{}\n"
     except Exception:
@@ -248,27 +441,20 @@ def jsonc_update_file(path, key, value):
     new_text = jsonc_set_top_level(text, key, value)
     if new_text == text:
         return False
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".global-menu.tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            handle.write(new_text)
-        os.replace(tmp, path)
-        return True
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except Exception:
-            pass
-        return False
+    return atomic_config_write(target, new_text)
 
 
 def ini_set_setting(path, section, key, value):
+    target = safe_config_write_target(path)
+    if target is None:
+        return False
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(target, "r", encoding="utf-8") as handle:
             text = handle.read()
     except FileNotFoundError:
         text = ""
+    except Exception:
+        return False
     lines = text.splitlines()
     header = "[" + section + "]"
     section_start = None
@@ -302,19 +488,7 @@ def ini_set_setting(path, section, key, value):
     new_text = "\n".join(lines) + "\n"
     if new_text == text:
         return False
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".global-menu.tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            handle.write(new_text)
-        os.replace(tmp, path)
-        return True
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except Exception:
-            pass
-        return False
+    return atomic_config_write(target, new_text)
 
 
 def vscode_family_tokens(window):
@@ -405,8 +579,11 @@ def ensure_gtk3_menubar_css():
     """
     config_root = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     path = os.path.join(config_root, "gtk-3.0", "gtk.css")
+    target = safe_config_write_target(path)
+    if target is None:
+        return False
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(target, "r", encoding="utf-8") as handle:
             text = handle.read()
     except FileNotFoundError:
         text = ""
@@ -420,24 +597,12 @@ def ensure_gtk3_menubar_css():
         prefix += "\n"
     if prefix:
         prefix += "\n"
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".global-menu.tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            handle.write(prefix + block)
-        os.replace(tmp, path)
-        return True
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except Exception:
-            pass
-        return False
+    return atomic_config_write(target, prefix + block)
 
 
 def apply_native_menubar_hide(window, hide):
     """Hide the focused app's own menu bar while the global menu is on."""
-    if not hide:
+    if not hide or not manage_native_menu_bars_enabled():
         return
     key = window_cache_key(window)
     if key is not None and key in native_hide_done:
@@ -464,6 +629,8 @@ def apply_native_menubar_hide(window, hide):
 
 def apply_startup_integration():
     """Apply menu-bar hiding/accessibility settings before apps launch."""
+    if not manage_native_menu_bars_enabled():
+        return
     config_root = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     home = os.path.expanduser("~")
     for name in (
@@ -1555,7 +1722,7 @@ def atspi_prime_chromium(app, timeout=0.9):
         return menu_bar, logical
     if not window_is_focused_pid(pid):
         return menu_bar, logical
-    run_wtype(["-M", "alt", "-k", "f", "-m", "alt"])
+    run_wtype(["-M", "alt", "-k", "f", "-m", "alt"], expected_pid=pid)
     sent_shortcut = True
     deadline = time.monotonic() + timeout
     next_web_check = 0.0
@@ -1588,7 +1755,7 @@ def atspi_prime_chromium(app, timeout=0.9):
                 break
             if not window_is_focused_pid(pid):
                 break
-            run_wtype(["-k", "Escape"])
+            run_wtype(["-k", "Escape"], expected_pid=pid)
             time.sleep(0.05)
     return menu_bar, logical
 
@@ -1750,7 +1917,7 @@ def atspi_close_chromium_menus(app, pid):
             return True
         if not window_is_focused_pid(pid):
             return False
-        run_wtype(["-k", "Escape"])
+        run_wtype(["-k", "Escape"], expected_pid=pid)
         time.sleep(0.04)
     return not atspi_chromium_popup_open(atspi_app_by_pid(pid) or app)
 
@@ -1779,7 +1946,7 @@ def atspi_chromium_menus(app, menu_bar, pid):
             if menus and (top_count <= 1 or len(menus) >= top_count):
                 break
             if window_is_focused_pid(pid) and atspi_chromium_popup_open(app):
-                run_wtype(["-k", "Escape"])
+                run_wtype(["-k", "Escape"], expected_pid=pid)
                 time.sleep(0.08)
     finally:
         atspi_close_chromium_menus(atspi_app_by_pid(pid) or app, pid)
@@ -2042,7 +2209,7 @@ def atspi_emergency_close_electron(pid):
             return True
         if not window_is_focused_pid(pid):
             return False
-        run_wtype(["-k", "Escape"])
+        run_wtype(["-k", "Escape"], expected_pid=pid)
         time.sleep(0.04)
     return not atspi_electron_popup_open(pid)
 
@@ -2126,12 +2293,8 @@ def load_web_menu_cache(window):
     identity = vscode_cache_identity(window)
     if not identity:
         return None
-    try:
-        with WEB_MENU_CACHE_LOCK:
-            with open(WEB_MENU_CACHE_PATH, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-    except Exception:
-        return None
+    with WEB_MENU_CACHE_LOCK:
+        data = read_private_json(WEB_MENU_CACHE_PATH)
     if not isinstance(data, dict):
         return None
     record = data.get(identity)
@@ -2169,29 +2332,12 @@ def store_web_menu_cache(window, menus):
         "menus": copy.deepcopy(menus),
     }
     record.update(vscode_config_stamp(window))
-    try:
-        with WEB_MENU_CACHE_LOCK:
-            try:
-                with open(WEB_MENU_CACHE_PATH, "r", encoding="utf-8") as handle:
-                    data = json.load(handle)
-                if not isinstance(data, dict):
-                    data = {}
-            except Exception:
-                data = {}
-            data[identity] = record
-            os.makedirs(os.path.dirname(WEB_MENU_CACHE_PATH), exist_ok=True)
-            tmp = WEB_MENU_CACHE_PATH + f".{os.getpid()}.tmp"
-            with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump(
-                    data, handle, ensure_ascii=True, separators=(",", ":")
-                )
-            os.replace(tmp, WEB_MENU_CACHE_PATH)
-            try:
-                os.chmod(WEB_MENU_CACHE_PATH, 0o600)
-            except Exception:
-                pass
-    except Exception:
-        pass
+    with WEB_MENU_CACHE_LOCK:
+        data = read_private_json(WEB_MENU_CACHE_PATH)
+        if not isinstance(data, dict):
+            data = {}
+        data[identity] = record
+        write_private_json(WEB_MENU_CACHE_PATH, data)
 
 
 def rewrite_menu_path_pid(menus, pid):
@@ -2254,9 +2400,9 @@ def dynamic_menu_fingerprint(window):
             exe = ""
     if exe:
         try:
-            stat = os.stat(exe)
-            mtime = round(stat.st_mtime, 3)
-            size = int(stat.st_size)
+            info = os.stat(exe)
+            mtime = round(info.st_mtime, 3)
+            size = int(info.st_size)
         except Exception:
             pass
     version = ""
@@ -2300,12 +2446,8 @@ def load_dynamic_menu_cache(window):
     identity = dynamic_menu_cache_identity(window)
     if not identity:
         return None
-    try:
-        with WEB_MENU_CACHE_LOCK:
-            with open(DYNAMIC_MENU_CACHE_PATH, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-    except Exception:
-        return None
+    with WEB_MENU_CACHE_LOCK:
+        data = read_private_json(DYNAMIC_MENU_CACHE_PATH)
     if not isinstance(data, dict):
         return None
     record = data.get(identity)
@@ -2350,29 +2492,12 @@ def store_dynamic_menu_cache(window, menus):
         "menus": copy.deepcopy(menus),
     }
     record.update(dynamic_menu_fingerprint(window))
-    try:
-        with WEB_MENU_CACHE_LOCK:
-            try:
-                with open(DYNAMIC_MENU_CACHE_PATH, "r", encoding="utf-8") as handle:
-                    data = json.load(handle)
-                if not isinstance(data, dict):
-                    data = {}
-            except Exception:
-                data = {}
-            data[identity] = record
-            os.makedirs(os.path.dirname(DYNAMIC_MENU_CACHE_PATH), exist_ok=True)
-            tmp = DYNAMIC_MENU_CACHE_PATH + f".{os.getpid()}.tmp"
-            with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump(
-                    data, handle, ensure_ascii=True, separators=(",", ":")
-                )
-            os.replace(tmp, DYNAMIC_MENU_CACHE_PATH)
-            try:
-                os.chmod(DYNAMIC_MENU_CACHE_PATH, 0o600)
-            except Exception:
-                pass
-    except Exception:
-        pass
+    with WEB_MENU_CACHE_LOCK:
+        data = read_private_json(DYNAMIC_MENU_CACHE_PATH)
+        if not isinstance(data, dict):
+            data = {}
+        data[identity] = record
+        write_private_json(DYNAMIC_MENU_CACHE_PATH, data)
 
 
 def atspi_button_menus(app, menu_bar, pid):
@@ -2786,7 +2911,7 @@ def atspi_close_web_menubar(pid, last_top=None, wrapper=None, app=None):
             return True
         if not window_is_focused_pid(pid):
             return False
-        run_wtype(["-k", "Escape"])
+        run_wtype(["-k", "Escape"], expected_pid=pid)
         time.sleep(0.05)
     _fresh, menu_bar = bar_present()
     return menu_bar is None
@@ -2908,7 +3033,7 @@ def _atspi_activate_web_menus_locked(app, steps):
                 # focus a leaf item; Return activates the focused command.
                 time.sleep(0.05)
                 if ok and window_is_focused_pid(pid):
-                    run_wtype(["-k", "Return"])
+                    run_wtype(["-k", "Return"], expected_pid=pid)
                     ok = True
                 deadline = time.monotonic() + 0.4
                 while time.monotonic() < deadline:
@@ -4149,6 +4274,8 @@ def maybe_autohide_native_menubar(window, app, menus):
     Xournal++ via the GTK3 CSS rule) are skipped so their accessible menus are
     not toggled away.
     """
+    if not manage_native_menu_bars_enabled():
+        return False
     pid = int(window.get("pid", 0) or 0)
     key = (pid, safe_name(window.get("address") if window else ""))
     if key in native_menubar_autohide_done:
@@ -4522,7 +4649,11 @@ def fallback_activate(path):
     return False
 
 
-def run_wtype(args):
+def run_wtype(args, expected_pid=None):
+    if not allow_keyboard_fallback_enabled():
+        return False
+    if expected_pid is not None and not window_is_focused_pid(expected_pid):
+        return False
     try:
         subprocess.run(
             ["wtype"] + args,
@@ -4561,9 +4692,56 @@ def send_wtype_combos(combos):
     return ok
 
 
+def remove_stale_socket(path):
+    """Unlink an existing socket only when it is our own Unix socket."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except Exception:
+        return False
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        return False
+    try:
+        os.unlink(path)
+        return True
+    except Exception:
+        return False
+
+
+def peer_uid(connection):
+    try:
+        creds = connection.getsockopt(
+            socket.SOL_SOCKET,
+            getattr(socket, "SO_PEERCRED", 17),
+            struct.calcsize("3i"),
+        )
+        _pid, uid, _gid = struct.unpack("3i", creds)
+        return uid
+    except Exception:
+        return None
+
+
+def ensure_runtime_directory():
+    if os.path.islink(RUNTIME_DIR):
+        return False
+    try:
+        os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
+        info = os.lstat(RUNTIME_DIR)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            return False
+        if (stat.S_IMODE(info.st_mode) & 0o077) != 0:
+            os.chmod(RUNTIME_DIR, 0o700)
+        return True
+    except Exception:
+        return False
+
+
 def socket_thread():
-    if os.path.exists(SOCKET_PATH):
-        os.unlink(SOCKET_PATH)
+    if not ensure_runtime_directory():
+        return
+    if not remove_stale_socket(SOCKET_PATH):
+        return
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(SOCKET_PATH)
     os.chmod(SOCKET_PATH, 0o600)
@@ -4571,6 +4749,13 @@ def socket_thread():
 
     while True:
         connection, _ = server.accept()
+        uid = peer_uid(connection)
+        if uid is not None and uid != os.getuid():
+            try:
+                connection.close()
+            except Exception:
+                pass
+            continue
         clients.add(connection)
         if current_menu is not None:
             send_menu(connection, current_menu)
@@ -4593,11 +4778,17 @@ def handle_client(connection):
         if not data:
             break
         buffer += data
+        if len(buffer) > MAX_CLIENT_BUFFER:
+            break
         while b"\n" in buffer:
             line, buffer = buffer.split(b"\n", 1)
+            if len(line) > MAX_CLIENT_BUFFER:
+                break
             try:
                 request = json.loads(line.decode("utf-8"))
             except Exception:
+                continue
+            if not isinstance(request, dict):
                 continue
 
             command = request.get("command")
@@ -4722,10 +4913,31 @@ def hypr_event_thread():
             time.sleep(1)
 
 
+def open_lock_file():
+    state_dir = os.path.dirname(LOCK_PATH)
+    os.makedirs(state_dir, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(LOCK_PATH, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            os.close(fd)
+            return None
+        os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "a+")
+    except Exception:
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+        return None
+
+
 def main():
     global lock_file, global_menu_enabled
-    os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
-    lock_file = open(LOCK_PATH, "a+")
+    lock_file = open_lock_file()
+    if lock_file is None:
+        return
     try:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:

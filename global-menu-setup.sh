@@ -8,7 +8,7 @@ STATE_DIR="$STATE_ROOT/global-menu"
 SERVICE_NAME="omarchy-global-menu.service"
 SERVICE_PATH="$HOME/.config/systemd/user/$SERVICE_NAME"
 ENV_CONF="$HOME/.config/environment.d/90-omarchy-global-menu.conf"
-RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+QT_ENV_ORIG="$STATE_DIR/qt-env-orig.json"
 QTSTYLE_SOURCE="$PLUGIN_DIR/qtstyle"
 QTSTYLE_BUILD="$STATE_DIR/qtstyle"
 
@@ -20,6 +20,21 @@ ensure_state_dir() {
   chmod 0700 "$STATE_DIR" 2>/dev/null || true
   [[ -L $STATE_DIR || ! -d $STATE_DIR ]] && return 1
   return 0
+}
+
+runtime_dir() {
+  local candidate
+  for candidate in "${XDG_RUNTIME_DIR:-}" "/run/user/$(id -u)"; do
+    [[ -n $candidate ]] || continue
+    [[ -d $candidate && ! -L $candidate ]] || continue
+    [[ -O $candidate ]] || continue
+    local mode
+    mode=$(stat -c '%a' "$candidate" 2>/dev/null || true)
+    [[ $mode =~ ^0?[0-7]00$ ]] || continue
+    printf '%s' "$candidate"
+    return 0
+  done
+  return 1
 }
 
 prepare_cleanup_helper() {
@@ -37,14 +52,103 @@ prepare_cleanup_helper() {
   chmod 0700 "$STATE_DIR/cleanup" 2>/dev/null || true
 }
 
+save_hypr_env() {
+  ensure_state_dir || return 1
+  [[ -e $QT_ENV_ORIG ]] && return 0
+  python3 - "$QT_ENV_ORIG" <<'PY'
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+path = sys.argv[1]
+
+def ours(key, value):
+    if not value:
+        return False
+    if key == "QT_STYLE_OVERRIDE":
+        return value == "omarchyglobalmenu"
+    if key == "QT_PLUGIN_PATH":
+        return "omarchy-global-menu" in value and "qtstyle" in value
+    return False
+
+values = {}
+try:
+    out = subprocess.check_output(
+        ["systemctl", "--user", "show-environment"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
+    for line in out.splitlines():
+        if line.startswith(("QT_PLUGIN_PATH=", "QT_STYLE_OVERRIDE=")):
+            key, value = line.split("=", 1)
+            values[key] = value
+except Exception:
+    pass
+for key in ("QT_PLUGIN_PATH", "QT_STYLE_OVERRIDE"):
+    if key not in values and key in os.environ:
+        values[key] = os.environ[key]
+record = {
+    key: ("" if ours(key, values.get(key, "")) else values.get(key, ""))
+    for key in ("QT_PLUGIN_PATH", "QT_STYLE_OVERRIDE")
+}
+parent = os.path.dirname(path)
+fd, tmp = tempfile.mkstemp(prefix=".qt-env-", dir=parent)
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(record, handle, ensure_ascii=True, separators=(",", ":"))
+    os.replace(tmp, path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except Exception:
+        pass
+PY
+}
+
+restore_hypr_env() {
+  [[ -f $QT_ENV_ORIG && ! -L $QT_ENV_ORIG ]] || return 0
+  python3 - "$QT_ENV_ORIG" <<'PY'
+import json
+import shutil
+import subprocess
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as handle:
+        record = json.load(handle)
+except Exception:
+    record = {}
+hyprctl = shutil.which("hyprctl")
+if not hyprctl:
+    sys.exit(0)
+for key in ("QT_PLUGIN_PATH", "QT_STYLE_OVERRIDE"):
+    value = record.get(key, "") if isinstance(record, dict) else ""
+    if not isinstance(value, str):
+        value = ""
+    try:
+        subprocess.run(
+            [hyprctl, "setenv", key, value],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+    except Exception:
+        pass
+PY
+}
+
 build_qtstyle() {
   local moc_bin tmp
   moc_bin="$(command -v moc 2>/dev/null || true)"
   [[ -z $moc_bin ]] && moc_bin="/usr/lib/qt6/moc"
   if [[ -f "$QTSTYLE_SOURCE/main.cpp" ]] && [[ -x $moc_bin ]] && command -v g++ >/dev/null 2>&1 && pkg-config --exists Qt6Widgets 2>/dev/null; then
     ensure_state_dir || return 1
-    tmp="$STATE_DIR/.qtstyle-tmp"
-    rm -rf "$tmp"
+    tmp=$(mktemp -d "$STATE_DIR/.qtstyle-tmp.XXXXXX") || return 1
     mkdir -p "$tmp/moc" "$tmp/styles"
     if (cd "$QTSTYLE_SOURCE" && "$moc_bin" main.cpp -o "$tmp/moc/main.moc" && g++ -fPIC -shared -O2 main.cpp -o "$tmp/styles/libomarchyglobalmenu.so" -I"$tmp/moc" $(pkg-config --cflags --libs Qt6Widgets)); then
       rm -rf "$QTSTYLE_BUILD"
@@ -99,6 +203,7 @@ path.write_text(text + block)
 PY
     done
     if command -v hyprctl >/dev/null 2>&1; then
+      save_hypr_env || true
       hyprctl setenv QT_PLUGIN_PATH "$plugin_path" >/dev/null 2>&1 || true
       hyprctl setenv QT_STYLE_OVERRIDE omarchyglobalmenu >/dev/null 2>&1 || true
     fi
@@ -125,10 +230,7 @@ text = re.sub(r"\n?" + re.escape(start) + r".*?" + re.escape(end) + r"\n?", "\n"
 path.write_text(text)
 PY
   done
-  if command -v hyprctl >/dev/null 2>&1; then
-    hyprctl setenv QT_STYLE_OVERRIDE "" >/dev/null 2>&1 || true
-    hyprctl setenv QT_PLUGIN_PATH "" >/dev/null 2>&1 || true
-  fi
+  restore_hypr_env || true
 }
 
 install_service() {
@@ -166,7 +268,10 @@ stop_service() {
 cleanup_runtime() {
   stop_service
   remove_environment
-  rm -f "$RUNTIME_DIR"/omarchy-global-menu-*
+  local rt
+  if rt=$(runtime_dir); then
+    rm -f "$rt"/omarchy-global-menu-*
+  fi
 }
 
 full_cleanup() {
@@ -195,8 +300,18 @@ cleanup_after_unload() {
   done
   local enabled=""
   if command -v omarchy >/dev/null 2>&1; then
-    enabled=$(omarchy plugin list --json 2>/dev/null \
-      | jq -r --arg id "$PLUGIN_ID" '.[] | select(.id == $id) | .enabled' 2>/dev/null || true)
+    enabled=$(omarchy plugin list --json 2>/dev/null | python3 -c '
+import json, sys
+target = sys.argv[1] if len(sys.argv) > 1 else ""
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for item in data if isinstance(data, list) else []:
+    if isinstance(item, dict) and item.get("id") == target:
+        print("true" if item.get("enabled") else "false")
+        break
+' "$PLUGIN_ID" 2>/dev/null || true)
   fi
   if [[ $enabled == false ]]; then
     cleanup_runtime
