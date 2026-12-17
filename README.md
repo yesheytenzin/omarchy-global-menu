@@ -4,6 +4,9 @@ This plugin adds a native Omarchy bar widget that follows the focused Hyprland
 window and shows the focused application's real menu bar. Menus are discovered
 automatically from the application itself; there are no per-app menu profiles.
 
+![Omarchy Global Menu preview](preview.png)
+
+
 ## Architecture
 
 - **Window tracker:** the Python backend watches `hypr/.socket2.sock` and
