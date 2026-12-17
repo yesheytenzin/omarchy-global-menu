@@ -283,6 +283,13 @@ full_cleanup() {
 }
 
 setup() {
+  ensure_state_dir || return 1
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$STATE_DIR/setup.lock" || return 1
+    flock -w 15 9 || return 1
+  fi
+  # Serialized setup runs may leave stale temporary build directories.
+  rm -rf -- "$STATE_DIR"/.qtstyle-tmp.* 2>/dev/null || true
   prepare_cleanup_helper || true
   build_qtstyle
   install_environment

@@ -22,8 +22,8 @@ automatically from the application itself; there are no per-app menu profiles.
   settings and GTK3/GTK4 settings/CSS hide native menu bars when those config
   files exist.
 
-The plugin does not download or execute remote code, does not use `sudo` or
-`pkexec`, and does not require `jq`.
+The plugin runs entirely as the current user, does not download or execute
+remote code, and does not require `jq`.
 
 ## Architecture
 
